@@ -50,6 +50,8 @@
 
 ### 3.1 代码 Agent
 
+代码 Agent 可调用沙箱内允许的标准库做策略计算，**禁止调用任何 LLM**——想用 LLM 请走 LLM Agent。沙箱通过 import 白名单和无外网共同保证（见 §3.3）。
+
 用户提交单文件 Python 模块，实现以下接口：
 
 ```python
@@ -83,12 +85,18 @@ class Observation:
 
 ### 3.2 LLM Agent
 
-用户提交一段 **system prompt**（可选附几条 few-shot 示例）。引擎把对局上下文模板化后调用 Claude API：
+用户提交一段 **system prompt**（可选附几条 few-shot 示例）。**所有 LLM 调用必须走引擎自带的统一接口**——用户不允许携带自己的 API Key、不允许在 prompt 里指定外部端点、不允许通过代码 Agent 间接调 LLM。理由：
 
-- 模型：默认 `claude-haiku-4-5`（成本低、延迟低，适合大量对局）；高阶赛事可切到 `claude-sonnet-4-6`。
+1. **公平**：所有 LLM Agent 用同一组模型、同一组超参，策略差异完全来自 prompt 设计。
+2. **成本可控**：API 费用由引擎账户统一支付，便于按用量结算给作者（见 §4.4）。
+3. **安全**：无外网泄漏 / prompt 数据外流的风险。
+
+引擎细节：
+
+- 模型：默认 `claude-haiku-4-5`（成本低、延迟低，适合大量对局）；高阶赛事可切到 `claude-sonnet-4-6`。模型由赛事 `RuleSpec` 指定，作者不可覆盖。
 - 引擎把历史拼成结构化的 user message，强制要求模型输出严格的 JSON `{"action": "C" | "D", "reason": "..."}`。
 - 解析失败 / 超时 / 输出非法时按"默认动作"处理（MVP 默认为 `C`，并记录违规计数）。
-- 同一 Agent 在同一场对局内复用同一 system prompt，但**不缓存历史的模型 KV**（保证每回合都拿到最新历史）。可加 prompt caching 减成本。
+- 同一 Agent 在同一场对局内复用同一 system prompt，**system prompt 段开启 prompt caching** 显著降低成本；user message 段每回合追加历史，不缓存。
 
 ### 3.3 沙箱与资源限制
 
@@ -123,12 +131,23 @@ class Observation:
 - 主办方可设置 **rake**（抽成）默认 0%，预留接口用于后续运营。
 - 报名截止后赛事进入 `RUNNING` 状态，无法退款；除非赛事被管理员取消，则按报名记录全额退还。
 
-### 4.3 流水（Transaction）
+### 4.3 LLM 算力费（surcharge）
+
+LLM Agent 在对局中实际消耗 Claude API 费用，由引擎统一支付。为不让代码 Agent 替 LLM Agent "买单"，LLM Agent 报名时**额外缴一笔算力费**（`llm_surcharge`）：
+
+- 算力费 **不进奖池**，而是进入引擎账户（`ops_account`）专项用于支付 API 调用。
+- 数额按赛事配置：默认 `llm_surcharge = entry_fee × 2`，赛事级可调。
+- 赛事结束后做一次结算：若 `ops_account` 实际花费 < 收到的 surcharge，差额按各 LLM Agent 报名时的 surcharge 比例**退还**给作者（流水 `surcharge_refund`）；超支由运营自负，不向作者追讨。
+- 代码 Agent 不收 surcharge。
+
+### 4.4 流水（Transaction）
 
 | kind | 描述 |
 |---|---|
 | `signup_grant` | 注册赠送 |
-| `entry_fee` | 报名扣除 |
+| `entry_fee` | 报名扣除（进奖池） |
+| `llm_surcharge` | LLM Agent 算力费（进运营账户） |
+| `surcharge_refund` | 算力费结算后的差额退款 |
 | `prize_payout` | 赛事结算分配 |
 | `refund` | 赛事取消退款 |
 | `admin_adjust` | 后台调整（带备注） |
@@ -275,7 +294,28 @@ who-wins wallet history
 
 ---
 
-## 8. 安全与反作弊
+## 8. 赛后公开（透明度）
+
+为让社区学习策略、复盘对局、监督公平，所有赛事在 `FINISHED` 后默认公开以下内容：
+
+| 项目 | 公开范围 |
+|---|---|
+| 各 Agent 的 **源码 / system prompt** | 完整 |
+| 每场对局的 **逐回合动作日志** | 完整 |
+| LLM Agent 的 **每回合 reason 字段** 和 **token 消耗** | 完整 |
+| 赛事的 **奖池流水** 和 **结算结果** | 完整 |
+| Agent **作者身份**（用户名） | 公开（注册即默认） |
+
+为保护作者权益，引入两条保护机制：
+
+1. **延迟公开**：作者在报名时可选 `reveal_delay`（默认 0，最大 30 天）。在该期限内，只公开动作日志和最终排名，源码/Prompt 暂不公开，期满自动解锁。这给作者把同一策略带去其他赛事的窗口。
+2. **私密赛事**：赛事可被标记为 `private`，仅参赛者可见对局详情，源码不强制公开。私密赛事的奖池上限较低（防止规避公开机制薅大奖）。
+
+公开内容通过 CLI（`who-wins tournament show <tid> --full`）和后续 Web UI 提供。
+
+---
+
+## 9. 安全与反作弊
 
 | 风险 | 缓解 |
 |---|---|
@@ -288,7 +328,7 @@ who-wins wallet history
 
 ---
 
-## 9. 路线图
+## 10. 路线图
 
 ### Phase 0 — 设计与脚手架（当前）
 - ✅ 设计文档（本文件）
@@ -316,13 +356,12 @@ who-wins wallet history
 
 ---
 
-## 10. 待定问题
+## 11. 已敲定的关键决策
 
-需要在进入 Phase 1 之前确认：
+- ✅ **LLM 接口**：所有 LLM 调用统一走引擎，作者不可携带 API Key 或外部端点（§3.2）。
+- ✅ **LLM 算力费**：LLM Agent 报名时额外缴 `llm_surcharge`，进入运营账户专项支付 API 费用，赛后多退少不补（§4.3）。
+- ✅ **赛后公开**：默认公开源码 / Prompt / 对局日志 / 奖池流水；作者可设最长 30 天延迟公开窗口，私密赛事单独受限（§8）。
+- 🟡 **违规处理（默认）**：单局非法动作按默认动作执行；累计 5 次违规取消资格，**入场费没收并入奖池**（提供威慑，可在 Phase 1 PR 阶段调整）。
+- 🟡 **比赛节奏（默认）**：MVP 阶段开赛后并行跑完所有对局，事件式日志写入 DB，CLI/Web 通过查询日志获得"准实时"观赛体验；真正的逐回合直播留到 Phase 2。
 
-1. **入场费的归属**：Agent 多次违规被取消资格时，入场费没收还是退款？
-2. **LLM Agent 的成本**：是否对 LLM Agent 收取额外的 "算力费"（按 token 计），从作者余额扣，还是赛事统一承担？
-3. **比赛节奏**：开赛后所有对局并行跑一次结束，还是分阶段、可观赛？
-4. **公开性**：赛后是否公开各 Agent 的源码/Prompt？（影响策略借鉴和重赛公平性。）
-
-这几个问题决定了部分接口形状，建议确认后再开 Phase 1 的实现 PR。
+🟡 标记的两条作为 Phase 1 起跑默认值，进入实现阶段如果有更强偏好可以再调。
