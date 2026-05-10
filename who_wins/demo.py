@@ -96,10 +96,9 @@ def main() -> None:
     if _has_llm():
         for a in agents:
             if isinstance(a, LLMAgent):
-                u = a.token_usage
-                print(f"\nLLM token usage ({a.name}): input={u['input']} "
-                      f"output={u['output']} cache_read={u['cache_read']} "
-                      f"cache_creation={u['cache_creation']}  violations={a.violations}")
+                items = ", ".join(f"{k}={v}" for k, v in sorted(a.token_usage.items()))
+                print(f"\nLLM ({a.name} via {a.transport.name}): "
+                      f"{items or '(no usage reported)'}  violations={a.violations}")
 
     print("\nFinal balances:")
     for name, owner in owners.items():

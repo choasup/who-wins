@@ -1,64 +1,46 @@
-import json
+"""LLMAgent tests — uses ScriptedTransport so the SDK is never touched."""
 import unittest
-from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 from who_wins.agents.llm import LLMAgent
+from who_wins.llm import LLMResponse, ScriptedTransport
 from who_wins.types import Action, Observation, RoundResult, RuleSpec
-
-
-def _fake_response(action: str, reason: str = "", usage: dict | None = None):
-    text_block = SimpleNamespace(type="text", text=json.dumps({"action": action, "reason": reason}))
-    usage_obj = SimpleNamespace(
-        input_tokens=(usage or {}).get("input_tokens", 12),
-        output_tokens=(usage or {}).get("output_tokens", 4),
-        cache_read_input_tokens=(usage or {}).get("cache_read_input_tokens", 0),
-        cache_creation_input_tokens=(usage or {}).get("cache_creation_input_tokens", 0),
-    )
-    return SimpleNamespace(content=[text_block], usage=usage_obj)
-
-
-def _client_returning(*responses):
-    """Build a fake Claude client that yields the given responses in order."""
-    client = MagicMock()
-    client.messages.create.side_effect = list(responses)
-    return client
 
 
 class TestLLMAgent(unittest.TestCase):
     def setUp(self):
         self.rules = RuleSpec(continuation_prob=1.0, max_rounds=10)
 
-    def test_parses_action_from_json(self):
-        client = _client_returning(_fake_response("D", "punishing"))
-        agent = LLMAgent(name="t", system_prompt="...", client=client)
-        agent.setup({"rules": self.rules})
+    def test_parses_action_from_response(self):
+        transport = ScriptedTransport([
+            LLMResponse(parsed={"action": "D", "reason": "punishing"},
+                        usage={"input": 12, "output": 4}),
+        ])
+        agent = LLMAgent(name="t", system_prompt="...", transport=transport)
+        agent.setup({})
 
         obs = Observation(round=0, history=(), rules=self.rules)
         self.assertEqual(agent.act(obs), Action.D)
         self.assertEqual(agent.last_reason, "punishing")
         self.assertEqual(agent.violations, 0)
-        self.assertEqual(agent.token_usage["input"], 12)
-        self.assertEqual(agent.token_usage["output"], 4)
+        self.assertEqual(agent.token_usage, {"input": 12, "output": 4})
 
-    def test_calls_messages_create_with_haiku_and_schema(self):
-        client = _client_returning(_fake_response("C"))
-        agent = LLMAgent(name="t", system_prompt="be nice", client=client)
-        agent.setup({"rules": self.rules})
+    def test_passes_schema_and_max_tokens_to_transport(self):
+        transport = ScriptedTransport([LLMResponse(parsed={"action": "C"})])
+        agent = LLMAgent(name="t", system_prompt="be nice", transport=transport, max_tokens=128)
+        agent.setup({})
 
         agent.act(Observation(round=0, history=(), rules=self.rules))
 
-        kwargs = client.messages.create.call_args.kwargs
-        self.assertEqual(kwargs["model"], "claude-haiku-4-5")
-        self.assertEqual(kwargs["system"][0]["text"], "be nice")
-        self.assertEqual(kwargs["system"][0]["cache_control"], {"type": "ephemeral"})
-        schema = kwargs["output_config"]["format"]["schema"]
-        self.assertEqual(schema["properties"]["action"]["enum"], ["C", "D"])
+        call = transport.calls[0]
+        self.assertEqual(call.max_tokens, 128)
+        self.assertEqual(call.system_prompt, "be nice")
+        self.assertEqual(call.schema["properties"]["action"]["enum"], ["C", "D"])
+        self.assertEqual(call.schema["required"], ["action"])
 
-    def test_includes_recent_history_in_prompt(self):
-        client = _client_returning(_fake_response("C"))
-        agent = LLMAgent(name="t", system_prompt="...", client=client)
-        agent.setup({"rules": self.rules})
+    def test_renders_recent_history_into_user_message(self):
+        transport = ScriptedTransport([LLMResponse(parsed={"action": "C"})])
+        agent = LLMAgent(name="t", system_prompt="...", transport=transport)
+        agent.setup({})
 
         history = (
             RoundResult(me=Action.C, opponent=Action.D),
@@ -66,41 +48,62 @@ class TestLLMAgent(unittest.TestCase):
         )
         agent.act(Observation(round=2, history=history, rules=self.rules))
 
-        user_msg = client.messages.create.call_args.kwargs["messages"][0]["content"]
-        self.assertIn("round 1: you=C  opponent=D", user_msg)
-        self.assertIn("round 2: you=D  opponent=D", user_msg)
-        self.assertIn("Round 3", user_msg)
+        msg = transport.calls[0].user_message
+        self.assertIn("round 1: you=C  opponent=D", msg)
+        self.assertIn("round 2: you=D  opponent=D", msg)
+        self.assertIn("Round 3", msg)
 
-    def test_invalid_json_falls_back_to_default(self):
-        bad = SimpleNamespace(content=[SimpleNamespace(type="text", text="not json")], usage=None)
-        client = MagicMock()
-        client.messages.create.side_effect = [bad]
-        agent = LLMAgent(name="t", system_prompt="...", client=client, on_failure=Action.D)
-        agent.setup({"rules": self.rules})
+    def test_caps_history_tail_in_user_message(self):
+        transport = ScriptedTransport([LLMResponse(parsed={"action": "C"})])
+        agent = LLMAgent(name="t", system_prompt="...", transport=transport)
+        agent.setup({})
+
+        history = tuple(
+            RoundResult(me=Action.C, opponent=Action.C) for _ in range(50)
+        )
+        agent.act(Observation(round=50, history=history, rules=self.rules))
+
+        msg = transport.calls[0].user_message
+        self.assertIn("earlier round(s) omitted", msg)
+        # Only ~20 rounds shown, not 50.
+        self.assertEqual(msg.count("you=C  opponent=C"), 20)
+
+    def test_transport_exception_falls_back_to_default(self):
+        transport = ScriptedTransport([RuntimeError("network down")])
+        agent = LLMAgent(name="t", system_prompt="...", transport=transport,
+                         on_failure=Action.D)
+        agent.setup({})
 
         result = agent.act(Observation(round=0, history=(), rules=self.rules))
         self.assertEqual(result, Action.D)
         self.assertEqual(agent.violations, 1)
+        self.assertEqual(agent.last_reason, "[transport error -> default action]")
 
-    def test_api_exception_falls_back_to_default(self):
-        client = MagicMock()
-        client.messages.create.side_effect = RuntimeError("network down")
-        agent = LLMAgent(name="t", system_prompt="...", client=client, on_failure=Action.C)
-        agent.setup({"rules": self.rules})
-
-        result = agent.act(Observation(round=0, history=(), rules=self.rules))
-        self.assertEqual(result, Action.C)
-        self.assertEqual(agent.violations, 1)
-
-    def test_setup_resets_violations_and_usage(self):
-        client = _client_returning(_fake_response("C"), _fake_response("C"))
-        agent = LLMAgent(name="t", system_prompt="...", client=client)
-        agent.setup({"rules": self.rules})
+    def test_setup_resets_state_per_match(self):
+        transport = ScriptedTransport([
+            LLMResponse(parsed={"action": "C"}, usage={"input": 5}),
+            LLMResponse(parsed={"action": "C"}, usage={"input": 5}),
+        ])
+        agent = LLMAgent(name="t", system_prompt="...", transport=transport)
+        agent.setup({})
         agent.act(Observation(round=0, history=(), rules=self.rules))
-        agent.violations = 3  # simulate prior match
-        agent.setup({"rules": self.rules})
+        agent.violations = 7
+
+        agent.setup({})  # new match
         self.assertEqual(agent.violations, 0)
-        self.assertEqual(agent.token_usage["input"], 0)
+        self.assertEqual(agent.token_usage, {})
+        self.assertEqual(agent.last_reason, "")
+
+    def test_accumulates_usage_across_rounds(self):
+        transport = ScriptedTransport([
+            LLMResponse(parsed={"action": "C"}, usage={"input": 10, "output": 4}),
+            LLMResponse(parsed={"action": "D"}, usage={"input": 12, "output": 5}),
+        ])
+        agent = LLMAgent(name="t", system_prompt="...", transport=transport)
+        agent.setup({})
+        agent.act(Observation(round=0, history=(), rules=self.rules))
+        agent.act(Observation(round=1, history=(), rules=self.rules))
+        self.assertEqual(agent.token_usage, {"input": 22, "output": 9})
 
 
 if __name__ == "__main__":
