@@ -8,6 +8,7 @@ from .baseline import (
     TitForTat,
     TitForTwoTats,
 )
+from .llm import LLMAgent
 
 BASELINES = [
     AlwaysCooperate,
@@ -23,6 +24,7 @@ __all__ = [
     "AlwaysCooperate",
     "AlwaysDefect",
     "Grudger",
+    "LLMAgent",
     "Pavlov",
     "RandomAgent",
     "TitForTat",

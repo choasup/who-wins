@@ -27,6 +27,15 @@ class TestTournament(unittest.TestCase):
         r2 = run_round_robin(agents2, rules, seed=7)
         self.assertEqual(r1.leaderboard, r2.leaderboard)
 
+    def test_match_rounds_forces_equal_length(self):
+        # With geometric termination + low δ matches end at random rounds; the
+        # match_rounds override pins every pair to exactly N rounds.
+        rules = RuleSpec(continuation_prob=0.5, max_rounds=10)
+        agents = [AlwaysCooperate(), AlwaysDefect(), TitForTat()]
+        result = run_round_robin(agents, rules, seed=42, match_rounds=50)
+        for m in result.matches:
+            self.assertEqual(m.rounds, 50)
+
 
 if __name__ == "__main__":
     unittest.main()
